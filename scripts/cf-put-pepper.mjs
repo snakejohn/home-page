@@ -7,34 +7,44 @@
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
 
-import { parseDevVars } from "./cf-run.mjs";
+import { validateAuthPepper } from "./cf-deploy.mjs";
+import {
+  REPO_ROOT,
+  buildCloudflareEnv,
+  loadOptionalDevVars,
+  resolveWranglerCommand,
+} from "./cf-wrangler.mjs";
 
-const vars = parseDevVars(
-  readFileSync(new URL("../.dev.vars", import.meta.url), "utf8"),
-);
+const devVars = loadOptionalDevVars(REPO_ROOT);
+const env = { ...buildCloudflareEnv(process.env, devVars), CI: "1" };
+const rawPepper = process.env.AUTH_PEPPER ?? devVars.AUTH_PEPPER ?? "";
 
-const token = vars.CLOUDFLARE_API_TOKEN;
-const pepper = vars.AUTH_PEPPER;
-
-if (!token) {
-  console.error("ERROR: CLOUDFLARE_API_TOKEN missing from .dev.vars");
+if (!env.CLOUDFLARE_API_TOKEN) {
+  console.error("ERROR: CLOUDFLARE_API_TOKEN missing from environment and .dev.vars");
   process.exit(1);
 }
-if (!pepper || pepper.length < 16) {
-  console.error(
-    `ERROR: AUTH_PEPPER missing or too short (${pepper ? pepper.length : 0} chars; want 16+).`,
-  );
+let pepper;
+try {
+  pepper = validateAuthPepper(rawPepper, { required: true });
+} catch (err) {
+  console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
 console.log(`AUTH_PEPPER length ${pepper.length} - uploading as a Worker secret`);
 
-const child = spawn("npx", ["wrangler", "secret", "put", "AUTH_PEPPER"], {
-  stdio: ["pipe", "inherit", "inherit"],
-  shell: process.platform === "win32",
-  env: { ...process.env, CLOUDFLARE_API_TOKEN: token, CI: "1" },
-});
+const { cmd, prefixArgs } = resolveWranglerCommand(REPO_ROOT);
+const extraArgs = process.argv.slice(2);
+const child = spawn(
+  cmd,
+  [...prefixArgs, "secret", "put", "AUTH_PEPPER", ...extraArgs],
+  {
+    cwd: REPO_ROOT,
+    stdio: ["pipe", "inherit", "inherit"],
+    shell: process.platform === "win32",
+    env,
+  },
+);
 
 child.stdin.write(pepper);
 child.stdin.end();

@@ -10,6 +10,11 @@
 # a 304 round-trip per file even when nothing changed. index.html itself is left
 # on the default (revalidated) so a fresh deploy is picked up immediately.
 
+/*
+  Content-Security-Policy: img-src 'self' https: data:
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
