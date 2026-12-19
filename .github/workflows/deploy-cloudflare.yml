@@ -1,0 +1,150 @@
+name: Deploy Cloudflare
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_env:
+        description: "Target environment set (selects Worker, D1 name, D1 ID, custom domain, and health URL together)"
+        type: choice
+        options:
+          - preview
+          - production
+        default: preview
+      dry_run:
+        description: "Preview only: bundle and validate config without touching remote D1 or Worker (uncheck to deploy)"
+        type: boolean
+        default: true
+      skip_migrations:
+        description: "Skip remote D1 migrations (only applies when dry_run is unchecked)"
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+
+concurrency:
+  group: deploy-cloudflare-${{ github.event_name == 'workflow_dispatch' && inputs.target_env || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, migrate D1, and deploy Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Automatic push deploys are opt-in via repo variable CLOUDFLARE_DEPLOY=true
+    # so forks without Cloudflare credentials never see failing push runs.
+    # Manual workflow_dispatch defaults to target_env=preview and dry_run=true.
+    if: github.event_name == 'workflow_dispatch' || vars.CLOUDFLARE_DEPLOY == 'true'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.12.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Resolve deploy mode and target environment
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TARGET_ENV="${{ inputs.target_env || 'preview' }}"
+            if [ "${{ inputs.dry_run }}" != "false" ]; then
+              DRY_RUN="true"
+            else
+              DRY_RUN="false"
+            fi
+          else
+            TARGET_ENV="production"
+            DRY_RUN="false"
+          fi
+          echo "target_env=$TARGET_ENV" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Cloudflare credentials and AUTH_PEPPER
+        if: ${{ steps.mode.outputs.dry_run != 'true' }}
+        env:
+          TARGET_ENV: ${{ steps.mode.outputs.target_env }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          PROD_PEPPER: ${{ secrets.AUTH_PEPPER }}
+          PREVIEW_PEPPER: ${{ secrets.CLOUDFLARE_PREVIEW_AUTH_PEPPER || secrets.AUTH_PEPPER }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Missing repository secret CLOUDFLARE_API_TOKEN. See docs/cloudflare-deploy.md."
+            exit 1
+          fi
+          if [ "$TARGET_ENV" = "preview" ]; then
+            EFFECTIVE_PEPPER="$PREVIEW_PEPPER"
+          else
+            EFFECTIVE_PEPPER="$PROD_PEPPER"
+          fi
+          TRIMMED_PEPPER="$(printf '%s' "$EFFECTIVE_PEPPER" | tr -d '[:space:]')"
+          if [ "${#TRIMMED_PEPPER}" -lt 16 ]; then
+            echo "::error::Missing or too-short AUTH_PEPPER secret (require 16+ characters) for target '$TARGET_ENV'. See docs/cloudflare-deploy.md."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      - name: Deploy to Cloudflare Workers + D1
+        id: cf_deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_TARGET_ENV: ${{ steps.mode.outputs.target_env }}
+          # Production target set
+          CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME }}
+          CLOUDFLARE_D1_NAME: ${{ vars.CLOUDFLARE_D1_NAME }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID || vars.CLOUDFLARE_D1_DATABASE_ID }}
+          CLOUDFLARE_CUSTOM_DOMAIN: ${{ vars.CLOUDFLARE_CUSTOM_DOMAIN }}
+          CLOUDFLARE_DEPLOY_URL: ${{ vars.CLOUDFLARE_DEPLOY_URL }}
+          # Preview target set (isolated from production D1 ID, custom domain, and health URL)
+          CLOUDFLARE_PREVIEW_WORKER_NAME: ${{ vars.CLOUDFLARE_PREVIEW_WORKER_NAME }}
+          CLOUDFLARE_PREVIEW_D1_NAME: ${{ vars.CLOUDFLARE_PREVIEW_D1_NAME }}
+          CLOUDFLARE_PREVIEW_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_PREVIEW_D1_DATABASE_ID || vars.CLOUDFLARE_PREVIEW_D1_DATABASE_ID }}
+          CLOUDFLARE_PREVIEW_CUSTOM_DOMAIN: ${{ vars.CLOUDFLARE_PREVIEW_CUSTOM_DOMAIN }}
+          CLOUDFLARE_PREVIEW_DEPLOY_URL: ${{ vars.CLOUDFLARE_PREVIEW_DEPLOY_URL }}
+          CLOUDFLARE_PREVIEW_AUTH_PEPPER: ${{ secrets.CLOUDFLARE_PREVIEW_AUTH_PEPPER }}
+          # Shared/optional runtime secrets
+          AUTH_PEPPER: ${{ secrets.AUTH_PEPPER }}
+          CAIYUN_WEATHER_TOKEN: ${{ secrets.CAIYUN_WEATHER_TOKEN }}
+          OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+          ALLOWED_ORIGINS: ${{ steps.mode.outputs.target_env == 'preview' && vars.CLOUDFLARE_PREVIEW_ALLOWED_ORIGINS || vars.ALLOWED_ORIGINS }}
+        run: |
+          TARGET_ENV="${{ steps.mode.outputs.target_env }}"
+          if [ "${{ steps.mode.outputs.dry_run }}" = "true" ]; then
+            ARGS=(--target "$TARGET_ENV" --skip-build --dry-run)
+          else
+            ARGS=(--target "$TARGET_ENV" --apply --skip-build --create-db --sync-secrets)
+            if [ "${{ inputs.skip_migrations }}" = "true" ]; then
+              ARGS+=(--skip-migrations)
+            fi
+          fi
+          node scripts/cf-deploy.mjs "${ARGS[@]}"
+
+      - name: Verify deployed /api/health
+        if: ${{ steps.mode.outputs.dry_run != 'true' }}
+        env:
+          HEALTH_URL: ${{ steps.cf_deploy.outputs.health_url }}
+        run: |
+          if [ -z "$HEALTH_URL" ]; then
+            echo "::error::cf-deploy did not emit health_url output."
+            exit 1
+          fi
+          echo "Verifying $HEALTH_URL"
+          RESPONSE=$(curl -fsS --retry 4 --retry-delay 2 "$HEALTH_URL")
+          echo "$RESPONSE"
+          echo "$RESPONSE" | grep -q '"status":"ok"'

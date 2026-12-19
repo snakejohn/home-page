@@ -17,9 +17,16 @@ import { createApp } from "./app";
  * AUTH_PEPPER is a secret (`wrangler secret put AUTH_PEPPER` / .dev.vars).
  * Local ambient D1 shape avoids a hard dep on @cloudflare/workers-types.
  */
+export interface CloudflareAssetsBinding {
+  fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>;
+}
+
 export interface Env {
   DB: CloudflareD1Database;
+  ASSETS?: CloudflareAssetsBinding;
   AUTH_PEPPER: string;
+  ALLOWED_ORIGINS?: string;
+  COOKIE_SECURE?: string;
   CAIYUN_WEATHER_TOKEN?: string;
   OPENWEATHER_API_KEY?: string;
 }
@@ -46,6 +53,28 @@ export interface WorkerExecutionContext {
   passThroughOnException(): void;
 }
 
+function parseAllowedOrigins(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const list = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function resolveCookieSecure(
+  raw: string | undefined,
+  requestUrl: string,
+): boolean {
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  try {
+    return new URL(requestUrl).protocol === "https:";
+  } catch {
+    return true;
+  }
+}
+
 export default {
   async fetch(
     req: Request,
@@ -54,6 +83,17 @@ export default {
   ): Promise<Response> {
     // ctx reserved for waitUntil-style work; keep signature design-aligned.
     void ctx;
+
+    // Non-API routes fall through to Static Assets when invoked via Worker.
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      pathname = "/";
+    }
+    if (!pathname.startsWith("/api/") && env.ASSETS) {
+      return env.ASSETS.fetch(req);
+    }
 
     // Fail closed when pepper missing/empty (parity with node.ts; R4/R8).
     if (!env.AUTH_PEPPER || env.AUTH_PEPPER.length === 0) {
@@ -77,8 +117,9 @@ export default {
       authPepper: env.AUTH_PEPPER,
       caiyunToken: env.CAIYUN_WEATHER_TOKEN,
       openWeatherKey: env.OPENWEATHER_API_KEY,
-      cookieSecure: true,
+      cookieSecure: resolveCookieSecure(env.COOKIE_SECURE, req.url),
       trustForwarded: true,
+      allowedOrigins: parseAllowedOrigins(env.ALLOWED_ORIGINS),
     });
     // Hono accepts optional env/executionCtx; cast keeps Worker-local ctx type isolated.
     return app.fetch(req, env, ctx as never);

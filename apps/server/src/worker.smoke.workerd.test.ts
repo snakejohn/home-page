@@ -150,8 +150,8 @@ describe("workerd smoke (task 18)", () => {
     expect(groupRes.status).toBe(201);
     const group = (await groupRes.json()) as { id: number };
 
-    const links: { id: number; position: number }[] = [];
-    for (const title of ["A", "B"]) {
+    const links: { id: number; position: number; rarity?: string | null }[] = [];
+    for (const [idx, title] of ["A", "B"].entries()) {
       const linkRes = await SELF.fetch(`${ORIGIN}/api/links`, {
         method: "POST",
         headers,
@@ -159,11 +159,13 @@ describe("workerd smoke (task 18)", () => {
           groupId: group.id,
           title,
           url: `https://example.com/${title.toLowerCase()}`,
+          ...(idx === 0 ? { rarity: "SSR" } : {}),
         }),
       });
       expect(linkRes.status).toBe(201);
-      links.push((await linkRes.json()) as { id: number; position: number });
+      links.push((await linkRes.json()) as { id: number; position: number; rarity?: string | null });
     }
+    expect(links[0]?.rarity).toBe("SSR");
 
     // Reorder links reverse — must use db.batch on D1 (no transaction).
     const reorderRes = await SELF.fetch(`${ORIGIN}/api/reorder`, {
@@ -184,13 +186,47 @@ describe("workerd smoke (task 18)", () => {
     const refreshed = await SELF.fetch(`${ORIGIN}/api/bootstrap`, { headers });
     expect(refreshed.status).toBe(200);
     const body = (await refreshed.json()) as {
-      links: { id: number; groupId: number; position: number }[];
+      links: { id: number; groupId: number; position: number; rarity?: string | null }[];
     };
     expect(body.links.filter(link => link.groupId === group.id)).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: links[0]!.id, position: links[1]!.position }),
+        expect.objectContaining({ id: links[0]!.id, position: links[1]!.position, rarity: "SSR" }),
         expect.objectContaining({ id: links[1]!.id, position: links[0]!.position }),
       ]),
     );
+  });
+
+  it("fails closed when AUTH_PEPPER is empty and forwards non-API paths to ASSETS", async () => {
+    const apiReq = new Request(`${ORIGIN}/api/health`, {
+      method: "GET",
+      headers: { Host: HOST },
+    });
+    const ctx1 = createExecutionContext();
+    const apiRes = await worker.fetch(apiReq, { ...env, AUTH_PEPPER: "" }, ctx1);
+    await waitOnExecutionContext(ctx1);
+    expect(apiRes.status).toBe(500);
+
+    let assetHit = false;
+    const pageReq = new Request(`${ORIGIN}/p/home`, { method: "GET" });
+    const ctx2 = createExecutionContext();
+    const pageRes = await worker.fetch(
+      pageReq,
+      {
+        ...env,
+        ASSETS: {
+          async fetch() {
+            assetHit = true;
+            return new Response("<html>ok</html>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            });
+          },
+        },
+      },
+      ctx2,
+    );
+    await waitOnExecutionContext(ctx2);
+    expect(assetHit).toBe(true);
+    expect(pageRes.status).toBe(200);
   });
 });

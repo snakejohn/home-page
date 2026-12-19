@@ -19,7 +19,34 @@
     "test:scripts": "vitest run --config scripts/vitest.config.ts",
     "smoke": "pnpm --filter @beacon/server exec vitest run src/node.smoke.test.ts",
     "db:generate": "pnpm --filter @beacon/db run generate",
-    "db:migrate": "pnpm --filter @beacon/db run migrate"
+    "db:migrate": "pnpm --filter @beacon/db run migrate",
+    "deploy": "node scripts/cf-deploy.mjs --apply --skip-build-if-present",
+    "cf:wrangler": "node scripts/cf-wrangler.mjs",
+    "cf:dev": "node scripts/cf-wrangler.mjs dev",
+    "cf:migrate:local": "node scripts/cf-wrangler.mjs d1 migrations apply DB --local",
+    "cf:migrate:remote": "node scripts/cf-wrangler.mjs d1 migrations apply DB --remote",
+    "cf:dry-run": "node scripts/cf-deploy.mjs --dry-run",
+    "cf:deploy": "node scripts/cf-deploy.mjs",
+    "cf:secret": "node scripts/cf-put-pepper.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "Cloudflare D1 SQLite database storing bookmarks, groups, pages, themes, and sessions."
+      },
+      "AUTH_PEPPER": {
+        "description": "Required random secret (16+ chars) used as an HMAC pepper for password hashing. Generate with `openssl rand -hex 32`."
+      },
+      "CAIYUN_WEATHER_TOKEN": {
+        "description": "Optional Caiyun Weather API token. Open-Meteo works without any key."
+      },
+      "OPENWEATHER_API_KEY": {
+        "description": "Optional OpenWeather API key. Open-Meteo works without any key."
+      },
+      "ALLOWED_ORIGINS": {
+        "description": "Optional comma-separated extra browser origins allowed for write APIs (leave empty for same-origin)."
+      }
+    }
   },
   "devDependencies": {
     "tsx": "^4.20.3",

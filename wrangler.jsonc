@@ -1,10 +1,12 @@
 // Cloudflare Workers + Static Assets (DESIGN.md §10.1 / design §3.2)
-// Deploy:
+// Quick deploy (dry-run by default; pass --apply to execute remote changes):
+//   pnpm cf:deploy --apply --create-db --sync-secrets
+// Or step-by-step (uses D1 binding name DB so custom DB names work too):
 //   pnpm build
-//   wrangler d1 migrations apply beacon --remote
-//   wrangler deploy
-// AUTH_PEPPER: `wrangler secret put AUTH_PEPPER` (or .dev.vars for local)
-// Never import programmatic migrate in worker.ts — only wrangler d1 migrations apply.
+//   pnpm cf:migrate:remote
+//   pnpm cf:wrangler deploy
+// AUTH_PEPPER: `pnpm cf:secret` / `wrangler secret put AUTH_PEPPER` (or copy .dev.vars.example -> .dev.vars for local)
+// Never import programmatic migrate in worker.ts -- only wrangler d1 migrations apply.
 {
   "name": "beacon",
   "main": "apps/server/src/worker.ts",
