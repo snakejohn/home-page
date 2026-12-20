@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -702,10 +709,10 @@ describe("cf-deploy helpers", () => {
         PLACEHOLDER_D1_ID,
       );
 
-      // Both per-run config directories and empty .wrangler root are cleaned up
+      // Only owned per-run directories are removed; the shared parent stays put
       expect(existsSync(resProd.path)).toBe(false);
       expect(existsSync(resPreview.path)).toBe(false);
-      expect(existsSync(path.join(fakeRepoRoot, ".wrangler"))).toBe(false);
+      expect(readdirSync(path.join(fakeRepoRoot, ".wrangler"))).toEqual([]);
     } finally {
       rmSync(fakeRepoRoot, { recursive: true, force: true });
     }
