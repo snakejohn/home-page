@@ -24,6 +24,8 @@ Beacon 原生支持运行在 **Cloudflare Workers + Static Assets + D1** 上：�
 
 如果你已 Fork 本仓库，也可以直接在 Cloudflare 控制台导入：
 
+> **先检查构建令牌的 D1 权限。** 在 **Settings -> Build -> API token** 选择有目标账号 **Account -> D1 -> Edit** 权限的令牌（同时保留 Workers Scripts Edit 等部署权限，见方式三）。[Cloudflare 默认生成的构建令牌](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/#api-token)不包含 D1 权限，而本项目的部署命令会查询数据库并执行远程迁移；仅在 Worker 运行时绑定 `DB` 不会给构建令牌补齐权限。
+
 1. 登录 Cloudflare Dashboard -> **Workers & Pages** -> **Create** -> **Import a repository**，选择你的仓库。
 2. 确认构建与部署命令：
    - **Build command**: `pnpm build`
@@ -33,7 +35,8 @@ Beacon 原生支持运行在 **Cloudflare Workers + Static Assets + D1** 上：�
    - `AUTH_PEPPER`（必填，16 位以上随机字符串）
    - `CAIYUN_WEATHER_TOKEN` / `OPENWEATHER_API_KEY`（可选，天气默认使用免 Key 的 Open-Meteo）
    - `ALLOWED_ORIGINS`（可选，仅前后端分离跨域部署时填写逗号分隔的 Origin）
-5. 保存并触发部署。
+5. 首次部署若 Worker 还没有远端 `AUTH_PEPPER`，还需在 **Settings -> Build -> Build variables and secrets** 配置同一个 `AUTH_PEPPER` 构建密钥，供脚本通过 `--secrets-file` 随代码原子上传。构建密钥和 Worker 运行时密钥是两个独立配置；已有有效远端密钥的后续部署无需重复提供。
+6. 保存并触发部署。
 
 ---
 
@@ -123,7 +126,9 @@ pnpm cf:deploy --target production --apply --create-db --sync-secrets
 pnpm cf:deploy --apply
 ```
 
-脚本会把解析后的临时配置写入已忽略的 `.wrangler/deploy.json`，不会污染仓库中的 `wrangler.jsonc`。
+脚本为每次运行创建独立的 `.wrangler/cf-deploy-<run>/deploy.json`，结束时删除该运行目录，不改动仓库中的 `wrangler.jsonc`。共享的 `.wrangler/` 父目录会保留，避免并发运行时互相删除。
+
+使用 `--env staging`（或 `CLOUDFLARE_ENV=staging`）时，Secret 预检、D1 查询/创建、迁移和发布均使用同一份配置与命名环境，包括 `env.staging.account_id`。项目锁定的 Wrangler 优先采用所选配置的 `account_id`（命名环境未指定时继承顶层），未配置时才使用 `CLOUDFLARE_ACCOUNT_ID`；切换环境前请确认目标账号。
 
 ### 手动分步命令（传统方式）
 

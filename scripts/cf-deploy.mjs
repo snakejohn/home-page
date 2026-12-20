@@ -23,7 +23,7 @@
  *      the Worker bundle via `wrangler deploy --secrets-file`.
  *   5. Mandatory post-deploy `/api/health` verification on every `--apply` run.
  *   6. Never dirties tracked `wrangler.jsonc` (writes temporary overrides to
- *      gitignored `.wrangler/deploy.json`).
+ *      gitignored per-run `.wrangler/cf-deploy-<run>/deploy.json`).
  *
  * Usage:
  *   node scripts/cf-deploy.mjs [options]
@@ -54,9 +54,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
-  rmdirSync,
   writeFileSync,
 } from "node:fs";
 import * as os from "node:os";
@@ -1212,13 +1210,8 @@ export async function withTemporaryWranglerConfig(
     return await callback(configPath, resolved);
   } finally {
     rmSync(runConfigDir, { recursive: true, force: true });
-    try {
-      if (readdirSync(wranglerRootDir).length === 0) {
-        rmdirSync(wranglerRootDir);
-      }
-    } catch {
-      // Ignore concurrent activity inside .wrangler/.
-    }
+    // The shared parent is not ours to remove: another process may have
+    // created it and be about to call mkdtempSync. Only delete our run directory.
   }
 }
 
@@ -1647,12 +1640,11 @@ async function runWrangler(args, options) {
   return runCommand(cmd, [...prefixArgs, ...args], options);
 }
 
-async function inspectRemoteWorkerSecrets(workerName, cfEnv) {
-  // `workerName` is already the resolved Cloudflare script name (including any
-  // `<name>-<env>` suffix for named environments). Do NOT also pass `--env`,
-  // because Wrangler's `getLegacyScriptName` appends `-${env}` a second time
-  // when both `--name` and `--env` are supplied.
-  const secretListArgs = ["secret", "list", "--format", "json", "--name", workerName];
+async function inspectRemoteWorkerSecrets(configArgs, cfEnv) {
+  // Reuse the deployment config/environment for both the account and Worker
+  // name. Do not combine an already-resolved --name with --env: Wrangler's
+  // legacy name handling would append the environment suffix a second time.
+  const secretListArgs = ["secret", "list", "--format", "json", ...configArgs];
   try {
     const res = await runWrangler(secretListArgs, {
       env: cfEnv,
@@ -1777,93 +1769,9 @@ async function main() {
       `${isPlaceholderDatabaseId(databaseId) ? "" : ` (${databaseId})`}`,
   );
 
-  // 0b) Preflight AUTH_PEPPER BEFORE any build or remote D1/Worker write.
-  if (opts.apply) {
-    console.log(
-      `[cf-deploy] Preflight checking AUTH_PEPPER for Worker "${workerName}"...`,
-    );
-  }
-  const preflight = await preflightAuthPepper({
-    apply: opts.apply,
-    syncSecrets: opts.syncSecrets,
-    workerName,
-    envName,
-    vars: effectiveVars,
-    baseConfig,
-    checkRemoteWorker: () => inspectRemoteWorkerSecrets(workerName, cfEnv),
-  });
-  if (preflight.autoEnabledSync) {
-    console.log(
-      `[cf-deploy] Remote Worker "${workerName}" has no AUTH_PEPPER yet; automatically bundling provided secret(s) via --secrets-file.`,
-    );
-  }
-
-  // 0c) On live deploy (--apply), read-only verify D1 database_id <-> database_name
-  //     (or resolve existing D1 by name) BEFORE any build or remote D1 write!
-  let d1NeedsCreate = false;
-  if (opts.apply) {
-    console.log(
-      `[cf-deploy] Preflight verifying D1 database "${databaseName}"...`,
-    );
-    const listRes = await runWrangler(["d1", "list", "--json"], {
-      env: cfEnv,
-      capture: true,
-    });
-    const d1Check = verifyOrResolveD1Target({
-      databaseName,
-      databaseId,
-      d1ListStdout: listRes.stdout,
-    });
-    if (d1Check.resolvedDatabaseId) {
-      databaseId = d1Check.resolvedDatabaseId;
-      console.log(
-        `[cf-deploy] Verified D1 database "${databaseName}" (${databaseId}).`,
-      );
-    } else if (createDb) {
-      d1NeedsCreate = true;
-    } else {
-      throw new Error(
-        `D1 database "${databaseName}" not found and no database_id is configured for target "${target}".\n` +
-          `Set the target's D1 database_id or rerun with --apply --create-db.`,
-      );
-    }
-  }
-
-  // 1) Build web assets unless skipped.
-  const distIndex = path.join(REPO_ROOT, "apps", "web", "dist", "index.html");
-  const shouldBuild =
-    !opts.skipBuild && !(opts.skipBuildIfPresent && existsSync(distIndex));
-  if (shouldBuild) {
-    console.log("[cf-deploy] Building workspace assets...");
-    const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
-    await runCommand(pnpmCmd, ["build"], { env: cfEnv });
-  } else {
-    console.log("[cf-deploy] Using existing apps/web/dist build.");
-  }
-
-  // 2) Create D1 database on live deploy only after all preflight checks & build succeeded.
-  if (opts.apply && d1NeedsCreate) {
-    console.log(`[cf-deploy] Creating D1 database "${databaseName}"...`);
-    const createRes = await runWrangler(["d1", "create", databaseName], {
-      env: cfEnv,
-      capture: true,
-    });
-    const createdId = parseCreatedD1Id(createRes.stdout);
-    if (!createdId) {
-      throw new Error(
-        `Created D1 database "${databaseName}", but could not parse database_id from Wrangler output.`,
-      );
-    }
-    databaseId = createdId;
-    console.log(
-      `[cf-deploy] Created D1 database "${databaseName}" (${databaseId}).`,
-    );
-  }
-
-  // 3) Materialize the exact validated target into an isolated per-invocation
-  //    temporary Wrangler config file (cleaned up in `finally`) so concurrent
-  //    dry-runs and live deploys never share `.wrangler/deploy.json`, and
-  //    Wrangler always executes against the exact D1/Worker/routes verified above.
+  // Materialize the selected target BEFORE any remote call. Secret preflight,
+  // D1 lookup/create, migrations and deploy must all resolve the same account
+  // and environment, including account_id overrides in env.<name>.
   const deployRes = await withTemporaryWranglerConfig(
     baseConfig,
     {
@@ -1876,7 +1784,7 @@ async function main() {
       target,
       envName,
     },
-    async (configPath) => {
+    async (configPath, resolvedConfig) => {
       console.log(
         `[cf-deploy] Wrote isolated per-run Wrangler config to ${path.relative(REPO_ROOT, configPath)}.`,
       );
@@ -1884,6 +1792,99 @@ async function main() {
       if (envName) {
         configArgs.push("--env", envName);
       }
+
+      // 0b) Preflight AUTH_PEPPER BEFORE any build or remote D1/Worker write.
+      if (opts.apply) {
+        console.log(
+          `[cf-deploy] Preflight checking AUTH_PEPPER for Worker "${workerName}"...`,
+        );
+      }
+      const preflight = await preflightAuthPepper({
+        apply: opts.apply,
+        syncSecrets: opts.syncSecrets,
+        workerName,
+        envName,
+        vars: effectiveVars,
+        baseConfig,
+        checkRemoteWorker: () => inspectRemoteWorkerSecrets(configArgs, cfEnv),
+      });
+      if (preflight.autoEnabledSync) {
+        console.log(
+          `[cf-deploy] Remote Worker "${workerName}" has no AUTH_PEPPER yet; automatically bundling provided secret(s) via --secrets-file.`,
+        );
+      }
+
+      // 0c) On live deploy (--apply), read-only verify D1 database_id <-> database_name
+      //     (or resolve existing D1 by name) BEFORE any build or remote D1 write!
+      let d1NeedsCreate = false;
+      if (opts.apply) {
+        console.log(
+          `[cf-deploy] Preflight verifying D1 database "${databaseName}"...`,
+        );
+        const listRes = await runWrangler(["d1", "list", "--json", ...configArgs], {
+          env: cfEnv,
+          capture: true,
+        });
+        const d1Check = verifyOrResolveD1Target({
+          databaseName,
+          databaseId,
+          d1ListStdout: listRes.stdout,
+        });
+        if (d1Check.resolvedDatabaseId) {
+          databaseId = d1Check.resolvedDatabaseId;
+          console.log(
+            `[cf-deploy] Verified D1 database "${databaseName}" (${databaseId}).`,
+          );
+        } else if (createDb) {
+          d1NeedsCreate = true;
+        } else {
+          throw new Error(
+            `D1 database "${databaseName}" not found and no database_id is configured for target "${target}".\n` +
+              `Set the target's D1 database_id or rerun with --apply --create-db.`,
+          );
+        }
+      }
+
+      // 1) Build web assets unless skipped.
+      const distIndex = path.join(REPO_ROOT, "apps", "web", "dist", "index.html");
+      const shouldBuild =
+        !opts.skipBuild && !(opts.skipBuildIfPresent && existsSync(distIndex));
+      if (shouldBuild) {
+        console.log("[cf-deploy] Building workspace assets...");
+        const pnpmCmd = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
+        await runCommand(pnpmCmd, ["build"], { env: cfEnv });
+      } else {
+        console.log("[cf-deploy] Using existing apps/web/dist build.");
+      }
+
+      // 2) Create D1 database on live deploy only after all preflight checks & build succeeded.
+      if (opts.apply && d1NeedsCreate) {
+        console.log(`[cf-deploy] Creating D1 database "${databaseName}"...`);
+        const createRes = await runWrangler(
+          ["d1", "create", databaseName, ...configArgs],
+          { env: cfEnv, capture: true },
+        );
+        const createdId = parseCreatedD1Id(createRes.stdout);
+        if (!createdId) {
+          throw new Error(
+            `Created D1 database "${databaseName}", but could not parse database_id from Wrangler output.`,
+          );
+        }
+        databaseId = createdId;
+        console.log(
+          `[cf-deploy] Created D1 database "${databaseName}" (${databaseId}).`,
+        );
+      }
+
+      // D1 lookup/create may have resolved a placeholder ID. Persist it in the
+      // same isolated config before migration/deploy, preserving all other envs.
+      const activeConfig = envName ? resolvedConfig.env[envName] : resolvedConfig;
+      const activeDbBinding = activeConfig.d1_databases.find((db) => db.binding === "DB");
+      activeDbBinding.database_id = databaseId;
+      writeFileSync(configPath, `${JSON.stringify(resolvedConfig, null, 2)}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+      });
 
       // 4) Default dry-run stops after validating the Worker bundle locally.
       if (opts.dryRun) {
